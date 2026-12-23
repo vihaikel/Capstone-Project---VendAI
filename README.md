@@ -73,7 +73,7 @@ pip install -r requirements.txt
 
 ## 2. Membuat Artefak Model (Notebook 01–06)
 
-Folder `data/processed/` dan `models/v1/` **di-ignore git**, jadi setelah clone keduanya harus dibuat ulang dengan menjalankan notebook.
+Folder `data/processed/` **di-ignore git**, jadi setelah clone folder itu harus dibuat dengan menjalankan notebook (seeding database butuh `data/processed/supplier_clean.csv`). Folder `models/v1/` **sudah ada di repository**, sehingga notebook hanya perlu dijalankan ulang jika model ingin dilatih ulang.
 
 1. Pastikan `data/raw/souvenir_vendor_dataset.csv` tersedia.
 2. Jalankan notebook secara berurutan, masing-masing dengan **Restart & Run All**:
@@ -84,9 +84,9 @@ Folder `data/processed/` dan `models/v1/` **di-ignore git**, jadi setelah clone 
 |---|---|---|
 | `model_pipeline.pkl` | 03 | 04, 05 |
 | `risk_tier_config.json` | 04 | 05, `db/seed.py` |
-| `vendai_model.pkl` | 05 | 06, API |
-| `vendor_catalog_scored.csv` | 06 | API (ranking), `db/seed.py` |
-| `ranking_config.json` | 06 | API (ranking), `db/seed.py` |
+| `vendai_model.pkl` | 05 | 06, API (`/risk_analysis`) |
+| `vendor_catalog_scored.csv` | 06 | API (`/procurement`), `db/seed.py` |
+| `ranking_config.json` | 06 | API (`/procurement`), `db/seed.py` |
 
 ## 3. Menyiapkan Database (PostgreSQL)
 
@@ -136,9 +136,12 @@ uvicorn app.main:app --reload
 | `GET` | `/health` | Cek server berjalan |
 | `GET` | `/categories` | Daftar kategori utama, sub-kategori, dan satuan (dari DB) |
 | `GET` | `/vendors` | Direktori vendor × item dari DB (filter, pencarian, sort, paginasi) |
-| `POST` | `/recommend` | Ranking vendor sesuai kebutuhan (logika `rank_vendors` notebook 06, dijalankan di SQL) |
+| `POST` | `/recommend` | Ranking vendor sesuai kebutuhan (logika `rank_vendors` notebook 06, dijalankan di SQL). Dipakai frontend |
+| `POST` | `/procurement` | Alur lengkap dalam satu panggilan: ranking dari `vendor_catalog_scored.csv`, lalu penjelasan Gemini |
 | `POST` | `/risk_analysis` | Menilai risiko satu vendor → `Risk_Score` dan `Risk_Tier` |
 | `POST` | `/generate_explanation` | Penjelasan hasil rekomendasi/ranking dalam bahasa Indonesia (Gemini) |
+
+CORS hanya mengizinkan `http://localhost:5173` (frontend Vite).
 
 ### `GET /vendors`
 
@@ -177,9 +180,11 @@ Bentuk response (nilai item hanya ilustrasi):
 
 Response: daftar item seperti `GET /vendors`, ditambah `rank`, `total_price`, dan `score`, diurutkan dari skor tertinggi. Aturan filter dan skor dijelaskan di [Ranking Vendor](#ranking-vendor); bobot dan tier yang dikecualikan dibaca dari `ranking_configs` yang aktif.
 
+Validasi request: `quantity` dan `budget` harus > 0, `deadline_days` (opsional) harus > 3, dan `top_k` 1–10 (default 5). `vendor_type` opsional.
+
 ### `POST /risk_analysis`
 
-Request: 8 fitur vendor. Semua field boleh `null` (diimputasi median data train). Field di luar 8 fitur ini **ditolak** (`extra="forbid"`).
+Request: 8 fitur vendor, ditambah `Supplier_ID` opsional (hanya diteruskan ke response). Semua field boleh `null`. Field di luar daftar ini **ditolak** (`extra="forbid"`). Logika ada di `app/services/risk_prediction.py`, yang memuat `models/v1/vendai_model.pkl`.
 
 ```json
 {
@@ -205,6 +210,7 @@ Response:
 
 ```json
 {
+  "Supplier_ID": null,
   "Risk_Score": 0.0133,
   "Operasional_Buruk": false,
   "Teknis_Buruk": false,
@@ -217,16 +223,27 @@ Arti setiap field dijelaskan di [Output per vendor](#output-per-vendor).
 
 ### `POST /generate_explanation`
 
-Request: daftar vendor hasil ranking (minimal 1) dan pertanyaan opsional. Model diinstruksikan untuk tidak menghitung ulang skor atau mengubah urutan ranking.
+Request: kebutuhan pengadaan (`procurement_request`), daftar vendor hasil ranking (`supplier`, minimal 1), dan pertanyaan opsional. Model diinstruksikan untuk tidak menghitung ulang skor atau mengubah urutan ranking. Hanya `Rank` dan `Supplier_ID` yang wajib di tiap vendor; field lain (harga, lead time, risiko, dst.) opsional.
 
 ```json
 {
+  "procurement_request": {
+    "main_category": "Kustomisasi & Produksi",
+    "sub_category": "Produksi Handuk Custom",
+    "quantity": 300,
+    "budget": 12000000,
+    "deadline_days": 21
+  },
   "supplier": [
     {
-      "Supplier_ID": "SUP_02808",
       "Rank": 1,
+      "Supplier_ID": "SUP_02808",
+      "Unit_Price_IDR": 12500,
+      "Total_Price": 3750000,
+      "Lead_Time_Days": 3,
       "Risk_Score": 0.05,
-      "Attributes": {"Unit_Price_IDR": 12500, "Lead_Time_Days": 3, "Risk_Tier": "Rendah"}
+      "Risk_Tier": "Rendah",
+      "Score": 0.956
     }
   ],
   "question": "Kenapa vendor ini direkomendasikan?"
@@ -239,13 +256,28 @@ Response:
 { "explanation": "Ringkasan rekomendasi: ...", "model": "gemini-3.8-flash" }
 ```
 
+### `POST /procurement`
+
+Menggabungkan dua tahap dalam satu panggilan: ranking vendor lalu penjelasan Gemini. Request sama dengan `/recommend` (kategori, sub-kategori, `quantity`, `budget`, `deadline_days`, `vendor_type`, `top_k`), ditambah `question` opsional. Berbeda dengan `/recommend`, ranking di sini dibaca dari `models/v1/vendor_catalog_scored.csv` dan `ranking_config.json` (`app/services/ranking.py`), bukan dari database.
+
+Response: `total`, `suppliers` (hasil ranking), `explanation`, `model`, dan `explanation_status`:
+
+| `explanation_status` | Arti |
+|---|---|
+| `success` | Ranking dan penjelasan berhasil |
+| `unavailable` / `failed` | Ranking tetap dikembalikan, tetapi Gemini tidak tersedia atau gagal (`explanation` = `null`) |
+| `no_recommendations` | Tidak ada vendor yang memenuhi kriteria (`total` = 0) |
+
 ### Penanganan Error
 
 | Status | Kondisi |
 |---|---|
 | `422` | Body tidak valid: tipe salah, nilai di luar rentang, ada field tambahan, atau `supplier` kosong |
-| `503` | Database tidak dapat diakses / `DATABASE_URL` kosong, artefak model tidak ditemukan, atau Gemini tidak mengembalikan jawaban |
+| `503` | Database tidak dapat diakses / `DATABASE_URL` kosong, artefak model atau katalog tidak ditemukan, atau Gemini tidak tersedia / tidak mengembalikan jawaban |
 | `502` | Pemanggilan Gemini gagal (API key salah, kuota habis, dsb.) |
+| `500` | `/procurement`: ranking gagal diproses karena kesalahan tak terduga |
+
+Pada `/procurement`, kegagalan Gemini tidak menghasilkan error: ranking tetap dikembalikan dengan `explanation_status` `unavailable` atau `failed`.
 
 ## 6. Menjalankan Frontend (React + Vite)
 
@@ -266,6 +298,50 @@ Buka `http://localhost:5173`. Jalankan API (langkah 5) bersamaan, karena fronten
 
 Jika API atau database tidak berjalan, frontend menampilkan peringatan "Data vendor gagal dimuat".
 
+### Tampilan Antarmuka
+
+Aplikasi berjalan dalam mode demo tanpa login: pengguna langsung masuk sebagai profil contoh (Gulamin Halim, Procurement Manager). Sidebar kiri berisi lima menu berikut. Panduan pemakaian lengkap per halaman ada di [`docs/tutorial/Tutorial-VendAI.pdf`](docs/tutorial/Tutorial-VendAI.pdf) (versi HTML: [`tutorial-vendai.html`](docs/tutorial/tutorial-vendai.html)).
+
+#### Ringkasan
+
+Halaman awal: tombol **Mulai rekomendasi AI**, banner insight, dan kartu ringkasan bisnis. "Total item vendor" diambil dari database; kartu lain ("Rekomendasi tersedia", "Potensi penghematan", "Permintaan aktif") masih angka contoh.
+
+![Halaman Ringkasan](docs/tutorial/img/01-ringkasan.png)
+
+#### Rekomendasi AI
+
+Pengguna mengisi kebutuhan pengadaan: kategori, produk, jumlah, anggaran, sisa hari menuju acara, dan prioritas. Sistem memanggil `POST /recommend`, lalu menampilkan shortlist vendor teratas. Vendor berisiko **Tinggi** otomatis dikecualikan.
+
+![Form kebutuhan pengadaan](docs/tutorial/img/02-rekomendasi-form.png)
+
+![Hasil rekomendasi vendor](docs/tutorial/img/03-rekomendasi-hasil.png)
+
+Tombol **Detail vendor** membuka rincian vendor: skor kecocokan, Risk Tier, ketepatan waktu, harga satuan, MOQ, lead time, dan kriteria teknis yang gagal. Dari sini vendor bisa ditambahkan ke perbandingan.
+
+![Detail vendor](docs/tutorial/img/04-detail-vendor.png)
+
+> Kotak "AI explanation" di halaman ini masih berupa teks status. Penjelasan Gemini (`/generate_explanation`, `/procurement`) sudah tersedia di API tetapi belum dipanggil oleh frontend.
+
+#### Direktori vendor
+
+Seluruh katalog vendor × item (36.065 baris) dari database, dengan pencarian (ID vendor atau deskripsi), filter kategori, pengurutan (skor risiko, harga, lead time), dan tombol **Muat lebih banyak**.
+
+![Direktori vendor](docs/tutorial/img/05-direktori.png)
+
+#### Perbandingan
+
+Membandingkan vendor yang dipilih dari Direktori atau Rekomendasi secara berdampingan: harga, ketepatan waktu, kualitas, dan kriteria teknis.
+
+![Perbandingan vendor](docs/tutorial/img/06-perbandingan.png)
+
+#### Pengadaan
+
+Daftar permintaan pengadaan dengan filter status dan tombol **Buat permintaan**. Data masih disimpan di state lokal (hilang saat halaman dimuat ulang), belum ke tabel `procurement_orders`.
+
+![Daftar permintaan pengadaan](docs/tutorial/img/07-pengadaan.png)
+
+![Form buat permintaan pengadaan](docs/tutorial/img/08-buat-permintaan.png)
+
 Build produksi: `npm run build` (output di `dist/`), pratinjau dengan `npm run preview`.
 
 ## Status Pengembangan
@@ -277,19 +353,15 @@ Build produksi: `npm run build` (output di `dist/`), pratinjau dengan `npm run p
 | Skema database & seeding (`db/`) | ✅ Selesai |
 | API `/health` | ✅ Berjalan |
 | API `/generate_explanation` | ✅ Terhubung ke Gemini (butuh `api_key.env`) |
-| API `/risk_analysis` (`app/services/rank_load.py`) | ⚠️ Belum tersambung ke artefak model, lihat catatan di bawah |
-| API `/categories`, `/vendors`, `/recommend` (`app/db.py`) | ✅ Membaca database PostgreSQL |
+| API `/risk_analysis` (`app/services/risk_prediction.py`) | ✅ Memuat `models/v1/vendai_model.pkl` dan memanggil `assign_risk_tier` |
+| API `/categories`, `/vendors`, `/recommend` (`app/main.py`, `app/db.py`) | ✅ Membaca database PostgreSQL |
+| API `/procurement` (`app/services/ranking.py`) | ✅ Ranking dari katalog CSV + penjelasan Gemini |
 | Frontend ↔ API | ✅ Ringkasan, Rekomendasi, Direktori, Perbandingan memakai data DB |
+| Penjelasan Gemini di frontend | ⏳ Endpoint siap, belum dipanggil dari halaman Rekomendasi AI |
 | Halaman Pengadaan | ⏳ Masih state lokal; perlu tabel `users` terisi (login) untuk disimpan ke `procurement_orders` |
-| Kartu metrik dummy di Ringkasan | ⏳ "Rekomendasi tersedia" dan "Potensi penghematan" masih angka contoh |
+| Kartu metrik dummy di Ringkasan | ⏳ "Rekomendasi tersedia", "Potensi penghematan", dan "Permintaan aktif" masih angka contoh |
 
-Hal yang perlu diperbaiki di `app/` agar `/risk_analysis` berjalan:
-
-- `rank_load.py` memuat `models/risk_model.pkl`, sedangkan artefak ada di `models/v1/vendai_model.pkl` (disimpan dengan `joblib`).
-- `rank_load.py` membaca key `rank_tier_config`, padahal key di artefak adalah `risk_tier_config`.
-- `assign_risk_tier` dipanggil dengan urutan argumen `(df, pipeline, config)`, padahal signature-nya `(pipeline, df, config)`.
-- Nama key response (`Operational_buruk`, `Teknis_buruk`) berbeda dengan output `assign_risk_tier` dan `RiskResponse` (`Operasional_Buruk`, `Teknis_Buruk`).
-- `main.py` memakai `status.HTTP_442_UNPROCESSABLE_ENTITY` (tidak ada); seharusnya `HTTP_422_UNPROCESSABLE_ENTITY`.
+> `/risk_analysis` memuat artefak yang di-pickle dengan scikit-learn 1.7.0, jadi API harus dijalankan dengan environment dari `requirements.txt` (Python 3.11).
 
 ---
 
@@ -331,13 +403,15 @@ Secara ringkas:
 ```
 Capstone-Project---VendAI/
 ├── app/
-│   ├── main.py              # FastAPI: /health, /categories, /vendors, /recommend, /risk_analysis, /generate_explanation
+│   ├── main.py              # FastAPI: /health, /categories, /vendors, /recommend, /procurement, /risk_analysis, /generate_explanation
 │   ├── schemas.py           # Skema request/response API (Pydantic)
 │   ├── risk_scoring.py      # Logika penentuan Risk Tier (dipakai notebook & API)
 │   ├── db.py                # Koneksi PostgreSQL (DATABASE_URL)
 │   └── services/
-│       ├── rank_load.py     # Memuat artefak model & prediksi risiko vendor
-│       └── gen_ai.py        # Penjelasan rekomendasi via Gemini (google-genai)
+│       ├── risk_prediction.py  # Memuat artefak model & prediksi risiko vendor (/risk_analysis)
+│       ├── vendor_load.py      # Memuat katalog ter-skor & konfigurasi ranking (CSV/JSON)
+│       ├── ranking.py          # Filter & ranking vendor dari katalog CSV (/procurement)
+│       └── gen_ai.py           # Penjelasan rekomendasi via Gemini (google-genai)
 ├── db/
 │   ├── schema.sql           # Skema PostgreSQL (vendor, katalog, model, rekomendasi, order)
 │   └── seed.py              # Mengisi tabel referensi dari hasil notebook
@@ -346,6 +420,8 @@ Capstone-Project---VendAI/
 │   ├── api.js               # Pemanggilan API + mapping data DB ke komponen
 │   ├── components/          # Metric, Money, PageHeader, StatusBadge, VendorLogo
 │   └── pages/               # Overview, Vendors, Recommendations, Compare, Procurement
+├── docs/
+│   └── tutorial/            # Tutorial pemakaian (PDF + HTML) dan screenshot UI di img/
 ├── index.html               # Entry point Vite
 ├── vite.config.js           # Proxy /api → FastAPI
 ├── package.json             # Dependency frontend
@@ -356,7 +432,7 @@ Capstone-Project---VendAI/
 │   │   └── souvenir_vendor_dataset.csv  # Dataset souvenir/hampers (dataset raw, sintetis)
 │   └── processed/           # Output notebook 01 & 02 (di-ignore git)
 ├── models/
-│   └── v1/                  # Artefak notebook 03–06 (di-ignore git)
+│   └── v1/                  # Artefak notebook 03–06 (disimpan di repository)
 │       ├── model_pipeline.pkl      # Pipeline terlatih (notebook 03)
 │       ├── risk_tier_config.json   # Aturan Risk Tier (notebook 04)
 │       ├── vendai_model.pkl        # Artefak final untuk deploy (notebook 05)
